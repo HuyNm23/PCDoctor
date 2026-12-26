@@ -1,10 +1,10 @@
 """
-PC Doctor - phần thu thập thông tin máy tính.
+PC Doctor TH² - phần thu thập thông tin máy tính.
 
 Dùng psutil cho các số liệu đa nền tảng và PowerShell/WMI cho các thông tin
 riêng của Windows (bản quyền, pin chi tiết, sức khỏe ổ cứng, nhiệt độ...).
-Mọi hàm đều "chịu lỗi": nếu không lấy được thông tin thì trả về None/rỗng
-kèm ghi chú, chứ không làm sập ứng dụng.
+Khi quét toàn bộ trên Windows, gom mọi truy vấn WMI/CIM vào 1 phiên PowerShell
+duy nhất để giảm mạnh tải CPU/RAM và tăng tốc độ quét.
 """
 from __future__ import annotations
 
@@ -17,6 +17,7 @@ import platform
 import re
 import subprocess
 import sys
+import threading
 import time
 from concurrent.futures import ThreadPoolExecutor, as_completed
 
@@ -24,6 +25,7 @@ import psutil
 
 IS_WINDOWS = sys.platform == "win32"
 _NO_WINDOW = 0x08000000 if IS_WINDOWS else 0
+_UNSET = object()
 
 
 # --------------------------------------------------------------------------- #
@@ -64,6 +66,23 @@ def run_ps(script: str, timeout: int = 30):
         return None
 
 
+def _get_power_plan() -> str | None:
+    if not IS_WINDOWS:
+        return None
+    try:
+        r = subprocess.run(
+            ["powercfg", "/getactivescheme"],
+            capture_output=True, timeout=8, creationflags=_NO_WINDOW,
+        )
+        out = r.stdout.decode("utf-8", errors="replace").strip()
+        if not out:
+            out = r.stdout.decode("mbcs", errors="replace").strip()
+        m = re.search(r"\((.+)\)", out)
+        return m.group(1) if m else (out or None)
+    except (OSError, subprocess.TimeoutExpired):
+        return None
+
+
 def as_list(x):
     if x is None:
         return []
@@ -98,7 +117,7 @@ def fmt_duration(seconds) -> str:
 # --------------------------------------------------------------------------- #
 # Hệ thống chung
 # --------------------------------------------------------------------------- #
-def get_system() -> dict:
+def get_system(raw=_UNSET) -> dict:
     boot = psutil.boot_time()
     d = {
         "hostname": platform.node(),
@@ -116,7 +135,7 @@ $os=Get-CimInstance Win32_OperatingSystem; $cs=Get-CimInstance Win32_ComputerSys
 $g=@(Get-CimInstance Win32_VideoController | Select-Object Name,DriverVersion,AdapterRAM);
 [pscustomobject]@{OS=$os.Caption;Ver=$os.Version;Build=$os.BuildNumber;Maker=$cs.Manufacturer;
  Model=$cs.Model;BIOS=$b.SMBIOSBIOSVersion;Serial=$b.SerialNumber;GPU=$g} | ConvertTo-Json -Depth 4 -Compress
-""")
+""") if raw is _UNSET else raw
         if isinstance(r, dict):
             if r.get("OS"):
                 d["os"] = r["OS"]
@@ -151,7 +170,7 @@ def _cpu_name() -> str:
 
 
 def get_cpu_ram() -> dict:
-    per_core = psutil.cpu_percent(interval=0.6, percpu=True)
+    per_core = psutil.cpu_percent(interval=0.5, percpu=True)
     freq = psutil.cpu_freq()
     vm, sw = psutil.virtual_memory(), psutil.swap_memory()
     return {
@@ -183,7 +202,7 @@ LICENSE_STATUS = {
 }
 
 
-def get_license() -> dict:
+def get_license(raw=_UNSET) -> dict:
     d = {"items": [], "activated": None, "oem_key_in_bios": None, "notes": []}
     if not IS_WINDOWS:
         d["notes"].append("Chỉ kiểm tra được bản quyền trên Windows.")
@@ -193,7 +212,7 @@ $p=@(Get-CimInstance SoftwareLicensingProduct -Filter "ApplicationID='{WIN_APP_I
   Select-Object Name,Description,LicenseStatus,PartialProductKey,GracePeriodRemaining,ProductKeyChannel);
 $oa=(Get-CimInstance SoftwareLicensingService).OA3xOriginalProductKey;
 [pscustomobject]@{{P=$p;OEM=[bool]$oa}} | ConvertTo-Json -Depth 4 -Compress
-""", timeout=60)
+""", timeout=60) if raw is _UNSET else raw
     if not isinstance(r, dict):
         d["notes"].append("Không đọc được thông tin bản quyền (WMI không phản hồi).")
         return d
@@ -240,7 +259,7 @@ $oa=(Get-CimInstance SoftwareLicensingService).OA3xOriginalProductKey;
 # --------------------------------------------------------------------------- #
 # Pin & nguồn điện
 # --------------------------------------------------------------------------- #
-def get_battery() -> dict:
+def get_battery(raw=_UNSET) -> dict:
     d = {"present": False, "percent": None, "plugged": None, "secsleft": None,
          "design_mwh": None, "full_mwh": None, "health": None, "cycle": None,
          "voltage_v": None, "charge_w": None, "discharge_w": None,
@@ -252,12 +271,8 @@ def get_battery() -> dict:
             d["secsleft"] = b.secsleft
 
     if IS_WINDOWS:
-        plan = run_ps("powercfg /getactivescheme | Out-String | ConvertTo-Json -Compress")
-        if isinstance(plan, str):
-            m = re.search(r"\((.+)\)", plan)
-            d["power_plan"] = m.group(1) if m else plan.strip()
-
-        if d["present"]:
+        if raw is _UNSET:
+            d["power_plan"] = _get_power_plan()
             r = run_ps(r"""
 function One($c,$p){ Get-CimInstance -Namespace root/wmi -ClassName $c | Select-Object -First 1 -Property $p }
 [pscustomobject]@{
@@ -266,7 +281,17 @@ function One($c,$p){ Get-CimInstance -Namespace root/wmi -ClassName $c | Select-
  T=One 'BatteryStatus' @('Voltage','ChargeRate','DischargeRate','PowerOnline','Charging');
  C=One 'BatteryCycleCount' @('CycleCount')
 } | ConvertTo-Json -Depth 4 -Compress
-""")
+""") if d["present"] else None
+        else:
+            r = raw if isinstance(raw, dict) else None
+            plan_txt = r.get("Plan") if isinstance(r, dict) else None
+            if isinstance(plan_txt, str) and plan_txt.strip():
+                m = re.search(r"\((.+)\)", plan_txt)
+                d["power_plan"] = m.group(1) if m else plan_txt.strip()
+            else:
+                d["power_plan"] = _get_power_plan()
+
+        if d["present"]:
             if isinstance(r, dict):
                 s, f = r.get("S") or {}, r.get("F") or {}
                 t, c = r.get("T") or {}, r.get("C") or {}
@@ -333,7 +358,7 @@ _BUS = {1: "SCSI", 3: "ATA", 7: "USB", 8: "RAID", 10: "SAS", 11: "SATA",
 _HEALTH = {0: "Healthy", 1: "Warning", 2: "Unhealthy", 5: "Unknown"}
 
 
-def get_disks() -> dict:
+def get_disks(raw=_UNSET) -> dict:
     d = {"partitions": [], "physical": [], "notes": []}
     for p in psutil.disk_partitions(all=False):
         if "cdrom" in p.opts or not p.fstype:
@@ -351,10 +376,11 @@ def get_disks() -> dict:
                                 "percent": u.percent})
     if IS_WINDOWS:
         r = run_ps(r"""
-@(Get-PhysicalDisk | ForEach-Object { $c = $_ | Get-StorageReliabilityCounter;
+@(Get-CimInstance -Namespace root/Microsoft/Windows/Storage -ClassName MSFT_PhysicalDisk | ForEach-Object {
+ $c = Get-CimAssociatedInstance -InputObject $_ -Association MSFT_PhysicalDiskToStorageReliabilityCounter -ResultClassName MSFT_StorageReliabilityCounter;
  [pscustomobject]@{Name=$_.FriendlyName;Media=$_.MediaType;Bus=$_.BusType;Health=$_.HealthStatus;
   Size=$_.Size;Temp=$c.Temperature;Wear=$c.Wear;Hours=$c.PowerOnHours} }) | ConvertTo-Json -Depth 3 -Compress
-""")
+""") if raw is _UNSET else raw
         for x in as_list(r):
             if not isinstance(x, dict):
                 continue
@@ -385,7 +411,7 @@ def get_processes() -> dict:
             procs.append(p)
         except (psutil.NoSuchProcess, psutil.AccessDenied):
             pass
-    time.sleep(0.8)
+    time.sleep(0.6)
     ncpu = psutil.cpu_count() or 1
     rows = []
     for p in procs:
@@ -432,13 +458,13 @@ def kill_pids(pids) -> tuple[int, list[str]]:
     return ok, errors
 
 
-def get_startup() -> dict:
+def get_startup(raw=_UNSET) -> dict:
     d = {"items": [], "notes": []}
     if not IS_WINDOWS:
         d["notes"].append("Danh sách ứng dụng khởi động chỉ hỗ trợ Windows.")
         return d
     r = run_ps("@(Get-CimInstance Win32_StartupCommand | Select-Object Name,Command,Location,User)"
-               " | ConvertTo-Json -Compress")
+               " | ConvertTo-Json -Compress") if raw is _UNSET else raw
     for x in as_list(r):
         if isinstance(x, dict):
             d["items"].append({"name": x.get("Name"), "command": x.get("Command"),
@@ -449,7 +475,7 @@ def get_startup() -> dict:
 # --------------------------------------------------------------------------- #
 # Nhiệt độ
 # --------------------------------------------------------------------------- #
-def get_temps() -> dict:
+def get_temps(raw=_UNSET) -> dict:
     d = {"sensors": [], "notes": []}
     if IS_WINDOWS:
         r = run_ps(r"""
@@ -461,10 +487,11 @@ Get-CimInstance Win32_PerfFormattedData_Counters_ThermalZoneInformation | ForEac
  [void]$o.Add([pscustomobject]@{Src='ThermalZone';Name=$_.Name;C=[math]::Round($_.Temperature-273.15,1)}) }
 Get-CimInstance -Namespace root/wmi -ClassName MSAcpi_ThermalZoneTemperature | ForEach-Object {
  [void]$o.Add([pscustomobject]@{Src='ACPI';Name=$_.InstanceName;C=[math]::Round($_.CurrentTemperature/10-273.15,1)}) }
-Get-PhysicalDisk | ForEach-Object { $c = $_ | Get-StorageReliabilityCounter; if($c.Temperature){
- [void]$o.Add([pscustomobject]@{Src='Disk';Name=$_.FriendlyName;C=[double]$c.Temperature}) } }
+Get-CimInstance -Namespace root/Microsoft/Windows/Storage -ClassName MSFT_PhysicalDisk | ForEach-Object {
+ $c = Get-CimAssociatedInstance -InputObject $_ -Association MSFT_PhysicalDiskToStorageReliabilityCounter -ResultClassName MSFT_StorageReliabilityCounter;
+ if($c.Temperature){ [void]$o.Add([pscustomobject]@{Src='Disk';Name=$_.FriendlyName;C=[double]$c.Temperature}) } }
 ConvertTo-Json -InputObject @($o) -Compress
-""", timeout=40)
+""", timeout=40) if raw is _UNSET else raw
         items = [x for x in as_list(r) if isinstance(x, dict) and x.get("C") is not None]
         has_tz = any(x["Src"] == "ThermalZone" for x in items)
         label = {"HWMonitor": "Cảm biến phần cứng", "ThermalZone": "Vùng nhiệt (mainboard/CPU)",
@@ -498,7 +525,7 @@ ConvertTo-Json -InputObject @($o) -Compress
 
 
 # --------------------------------------------------------------------------- #
-# Tổng hợp
+# Tổng hợp (gom 1 phiên PowerShell duy nhất trên Windows để chạy mượt)
 # --------------------------------------------------------------------------- #
 COLLECTORS = {
     "system": ("Thông tin hệ thống", get_system),
@@ -511,20 +538,156 @@ COLLECTORS = {
     "temps": ("Nhiệt độ", get_temps),
 }
 
+_BATCH_PS_KEYS = ("system", "disks", "battery", "startup", "temps", "license")
+
+
+def _stream_windows_batch(has_battery: bool, on_section, timeout: int = 60):
+    """Chạy 1 PowerShell duy nhất lấy toàn bộ WMI/CIM, đẩy từng dòng JSON về ngay khi xong."""
+    bat_block = (
+        "function One($c,$p){ Get-CimInstance -Namespace root/wmi -ClassName $c | Select-Object -First 1 -Property $p }\n"
+        "Emit 'battery' @{\n"
+        "  Plan=$plan\n"
+        "  S=One 'BatteryStaticData' @('DesignedCapacity','ManufactureName','DeviceName','Chemistry')\n"
+        "  F=One 'BatteryFullChargedCapacity' @('FullChargedCapacity')\n"
+        "  T=One 'BatteryStatus' @('Voltage','ChargeRate','DischargeRate','PowerOnline','Charging')\n"
+        "  C=One 'BatteryCycleCount' @('CycleCount')\n"
+        "}\n"
+        if has_battery else "Emit 'battery' @{ Plan=$plan }\n"
+    )
+    script = (
+        "[Console]::OutputEncoding=[System.Text.Encoding]::UTF8\n"
+        "$ErrorActionPreference='SilentlyContinue'\n"
+        "function Emit($k,$v){ [Console]::Out.WriteLine(([pscustomobject]@{k=$k;v=$v} | ConvertTo-Json -Depth 4 -Compress)) }\n"
+        "$os=Get-CimInstance Win32_OperatingSystem; $cs=Get-CimInstance Win32_ComputerSystem; $b=Get-CimInstance Win32_BIOS\n"
+        "$g=@(Get-CimInstance Win32_VideoController | Select-Object Name,DriverVersion,AdapterRAM)\n"
+        "Emit 'system' @{OS=$os.Caption;Ver=$os.Version;Build=$os.BuildNumber;Maker=$cs.Manufacturer;Model=$cs.Model;BIOS=$b.SMBIOSBIOSVersion;Serial=$b.SerialNumber;GPU=$g}\n"
+        "$disks=@(Get-CimInstance -Namespace root/Microsoft/Windows/Storage -ClassName MSFT_PhysicalDisk | ForEach-Object {\n"
+        "  $c=Get-CimAssociatedInstance -InputObject $_ -Association MSFT_PhysicalDiskToStorageReliabilityCounter -ResultClassName MSFT_StorageReliabilityCounter\n"
+        "  [pscustomobject]@{Name=$_.FriendlyName;Media=$_.MediaType;Bus=$_.BusType;Health=$_.HealthStatus;Size=$_.Size;Temp=$c.Temperature;Wear=$c.Wear;Hours=$c.PowerOnHours}\n"
+        "})\n"
+        "Emit 'disks' $disks\n"
+        "$plan=(powercfg /getactivescheme | Out-String)\n"
+        + bat_block +
+        "Emit 'startup' @(Get-CimInstance Win32_StartupCommand | Select-Object Name,Command,Location,User)\n"
+        "$o=New-Object System.Collections.ArrayList\n"
+        "foreach($ns in 'root/LibreHardwareMonitor','root/OpenHardwareMonitor'){\n"
+        "  Get-CimInstance -Namespace $ns -ClassName Sensor | Where-Object {$_.SensorType -eq 'Temperature'} |\n"
+        "  ForEach-Object { [void]$o.Add([pscustomobject]@{Src='HWMonitor';Name=\"$($_.Parent) - $($_.Name)\";C=[double]$_.Value}) }\n"
+        "}\n"
+        "Get-CimInstance Win32_PerfFormattedData_Counters_ThermalZoneInformation | ForEach-Object {\n"
+        "  [void]$o.Add([pscustomobject]@{Src='ThermalZone';Name=$_.Name;C=[math]::Round($_.Temperature-273.15,1)})\n"
+        "}\n"
+        "Get-CimInstance -Namespace root/wmi -ClassName MSAcpi_ThermalZoneTemperature | ForEach-Object {\n"
+        "  [void]$o.Add([pscustomobject]@{Src='ACPI';Name=$_.InstanceName;C=[math]::Round($_.CurrentTemperature/10-273.15,1)})\n"
+        "}\n"
+        "foreach($dk in $disks){ if($dk.Temp){ [void]$o.Add([pscustomobject]@{Src='Disk';Name=$dk.Name;C=[double]$dk.Temp}) } }\n"
+        "Emit 'temps' @($o)\n"
+        f"$p=@(Get-CimInstance SoftwareLicensingProduct -Filter \"ApplicationID='{WIN_APP_ID}' AND PartialProductKey IS NOT NULL\" | Select-Object Name,Description,LicenseStatus,PartialProductKey,GracePeriodRemaining,ProductKeyChannel)\n"
+        "$oa=(Get-CimInstance SoftwareLicensingService).OA3xOriginalProductKey\n"
+        "Emit 'license' @{P=$p;OEM=[bool]$oa}\n"
+    )
+    encoded = base64.b64encode(script.encode("utf-16-le")).decode("ascii")
+    try:
+        proc = subprocess.Popen(
+            ["powershell.exe", "-NoProfile", "-NonInteractive",
+             "-ExecutionPolicy", "Bypass", "-EncodedCommand", encoded],
+            stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, creationflags=_NO_WINDOW,
+        )
+    except OSError:
+        return
+    timer = threading.Timer(timeout, proc.kill)
+    timer.start()
+    try:
+        assert proc.stdout is not None
+        for raw_line in proc.stdout:
+            line = raw_line.decode("utf-8", errors="replace").strip()
+            if not line:
+                continue
+            try:
+                msg = json.loads(line)
+            except json.JSONDecodeError:
+                continue
+            if isinstance(msg, dict) and "k" in msg:
+                on_section(msg["k"], msg.get("v"))
+        proc.wait(timeout=5)
+    except Exception:
+        try:
+            proc.kill()
+        except Exception:
+            pass
+    finally:
+        timer.cancel()
+
 
 def collect_all(progress=None) -> dict:
-    """Chạy song song các bộ thu thập. progress(done, total, label) được gọi khi xong từng mục."""
-    data = {}
-    with ThreadPoolExecutor(max_workers=4) as ex:
-        futures = {ex.submit(fn): (key, label) for key, (label, fn) in COLLECTORS.items()}
-        for i, fut in enumerate(as_completed(futures), 1):
-            key, label = futures[fut]
+    """Thu thập toàn bộ thông tin máy. progress(done, total, label) gọi khi xong từng mục."""
+    data: dict = {}
+    total = len(COLLECTORS)
+    done = 0
+    lock = threading.Lock()
+
+    def finish(key: str, value: dict):
+        nonlocal done
+        with lock:
+            if key in data:
+                return
+            data[key] = value
+            done += 1
+            cur = done
+        if progress:
+            progress(cur, total, COLLECTORS[key][0])
+
+    # Đo CPU trước khi bật PowerShell để không bị đo nhầm "CPU tải cao"
+    try:
+        finish("cpu", get_cpu_ram())
+    except Exception as e:  # noqa: BLE001
+        finish("cpu", {"error": str(e), "notes": [f"Lỗi khi đọc CPU & RAM: {e}"]})
+
+    if IS_WINDOWS:
+        has_bat = psutil.sensors_battery() is not None
+        parsers = {
+            "system": get_system, "disks": get_disks, "battery": get_battery,
+            "startup": get_startup, "temps": get_temps, "license": get_license,
+        }
+
+        def run_procs():
             try:
-                data[key] = fut.result()
+                finish("processes", get_processes())
             except Exception as e:  # noqa: BLE001
-                data[key] = {"error": str(e), "notes": [f"Lỗi khi đọc {label}: {e}"]}
-            if progress:
-                progress(i, len(futures), label)
+                finish("processes", {"error": str(e), "notes": [f"Lỗi khi đọc Tiến trình: {e}"]})
+
+        def on_section(key: str, val):
+            fn = parsers.get(key)
+            if not fn:
+                return
+            try:
+                finish(key, fn(raw=val))
+            except Exception as e:  # noqa: BLE001
+                finish(key, {"error": str(e), "notes": [f"Lỗi khi đọc {COLLECTORS[key][0]}: {e}"]})
+
+        t_proc = threading.Thread(target=run_procs, daemon=True)
+        t_proc.start()
+        _stream_windows_batch(has_bat, on_section)
+        t_proc.join(timeout=15)
+
+        # Phòng trường hợp PowerShell lỗi/timeout sớm -> điền dữ liệu an toàn cho mục thiếu
+        for key in _BATCH_PS_KEYS:
+            if key not in data:
+                try:
+                    finish(key, parsers[key](raw=None))
+                except Exception as e:  # noqa: BLE001
+                    finish(key, {"error": str(e), "notes": [f"Lỗi khi đọc {COLLECTORS[key][0]}: {e}"]})
+    else:
+        rest = {k: v for k, v in COLLECTORS.items() if k != "cpu"}
+        with ThreadPoolExecutor(max_workers=len(rest)) as ex:
+            futures = {ex.submit(fn): (key, label) for key, (label, fn) in rest.items()}
+            for fut in as_completed(futures):
+                key, label = futures[fut]
+                try:
+                    finish(key, fut.result())
+                except Exception as e:  # noqa: BLE001
+                    finish(key, {"error": str(e), "notes": [f"Lỗi khi đọc {label}: {e}"]})
+
     data["scanned_at"] = datetime.datetime.now().strftime("%H:%M:%S %d/%m/%Y")
     data["admin"] = is_admin()
     return data
@@ -597,7 +760,7 @@ def evaluate(data: dict) -> tuple[int, list[tuple[str, str]]]:
 def build_report(data: dict) -> str:
     score, msgs = evaluate(data)
     s, c = data.get("system", {}), data.get("cpu", {})
-    L = ["=" * 60, "  PC DOCTOR - BÁO CÁO KHÁM TỔNG QUÁT MÁY TÍNH",
+    L = ["=" * 60, "  PC DOCTOR TH² - BÁO CÁO KHÁM TỔNG QUÁT MÁY TÍNH",
          f"  Thời gian: {data.get('scanned_at')}", "=" * 60, "",
          f"ĐIỂM SỨC KHỎE: {score}/100"]
     L += [f"  [{lv.upper()}] {t}" for lv, t in msgs]
